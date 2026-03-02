@@ -143,6 +143,22 @@ select:focus, input:focus { border-color: var(--accent); }
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
 ::-webkit-scrollbar-thumb:hover { background: var(--muted); }
 
+/* File list */
+.file-list { width: 100%; max-width: 600px; }
+.file-list-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+.file-list-header h3 { font-size: 15px; color: var(--text); }
+.file-list-actions { display: flex; gap: 8px; }
+.add-more-btn { background: var(--bg) !important; border: 1px solid var(--border) !important; color: var(--muted) !important; font-size: 12px !important; padding: 6px 14px !important; }
+.add-more-btn:hover { border-color: var(--accent) !important; color: var(--text) !important; }
+.process-btn { font-size: 12px !important; padding: 6px 18px !important; }
+.file-item { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 6px; font-size: 13px; }
+.file-item .file-info { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.file-item .file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-item .file-size { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.file-item .file-remove { background: none; border: none; color: var(--red); cursor: pointer; font-size: 16px; padding: 2px 6px; border-radius: 4px; opacity: 0.7; }
+.file-item .file-remove:hover { opacity: 1; background: rgba(239,68,68,0.1); }
+.file-list-summary { font-size: 12px; color: var(--muted); margin-top: 8px; text-align: center; }
+
 /* Error */
 .error-msg { background: rgba(239,68,68,0.1); border: 1px solid var(--red); color: var(--red); padding: 12px 16px; border-radius: 8px; font-size: 13px; margin-top: 12px; max-width: 600px; }
 </style>
@@ -154,7 +170,7 @@ select:focus, input:focus { border-color: var(--accent); }
     <h1>GSC Analytics Dashboard</h1>
     <div class="subtitle">Upload Google Search Console data to analyze</div>
   </div>
-  <button class="new-upload" id="newUploadBtn" onclick="resetToUpload()">Upload New File</button>
+  <button class="new-upload" id="newUploadBtn" onclick="resetToUpload()">Upload New Files</button>
 </div>
 
 <div class="tabs" id="tabsBar">
@@ -182,13 +198,24 @@ select:focus, input:focus { border-color: var(--accent); }
     <div class="upload-zone" id="uploadZone">
       <div class="icon">&#128202;</div>
       <h2>Upload GSC Data</h2>
-      <p>Drag and drop your CSV file here, or click to browse</p>
-      <button class="upload-btn" onclick="document.getElementById('fileInput').click()">Choose CSV File</button>
-      <input type="file" id="fileInput" accept=".csv">
+      <p>Drag and drop one or more CSV files here, or click to browse</p>
+      <button class="upload-btn" onclick="document.getElementById('fileInput').click()">Choose CSV Files</button>
+      <input type="file" id="fileInput" accept=".csv" multiple>
+    </div>
+    <div id="fileList" class="file-list" style="display:none">
+      <div class="file-list-header">
+        <h3>Files to process</h3>
+        <div class="file-list-actions">
+          <button class="upload-btn add-more-btn" onclick="document.getElementById('fileInput').click()">+ Add More Files</button>
+          <button class="upload-btn process-btn" id="processBtn" onclick="processAllFiles()">Process All Files</button>
+        </div>
+      </div>
+      <div id="fileItems"></div>
+      <div class="file-list-summary" id="fileSummary"></div>
     </div>
     <div class="upload-info">
-      Expects a CSV export with columns: <strong>data_date, site_url, url, query, is_anonymized_query, country, search_type, device, impressions, clicks, sum_position, country_code</strong> and SERP feature columns.
-      <br>Supports multi-domain GSC data. Markets are auto-detected from domain TLDs and country_code.
+      Expects CSV exports with columns: <strong>data_date, site_url, url, query, is_anonymized_query, country, search_type, device, impressions, clicks, sum_position, country_code</strong> and SERP feature columns.
+      <br>Supports multi-domain GSC data. Upload multiple files (e.g. split by date range) and they will be merged automatically.
     </div>
     <div id="uploadError"></div>
   </div>
@@ -900,31 +927,138 @@ function makeChart(containerId, config) {
 // ─── Upload Handling ───
 const uploadZone = document.getElementById('uploadZone');
 const fileInput = document.getElementById('fileInput');
+let pendingFiles = []; // Array of { file, id }
+let fileIdCounter = 0;
 
 uploadZone.addEventListener('dragover', e => { e.preventDefault(); uploadZone.classList.add('dragover'); });
 uploadZone.addEventListener('dragleave', () => uploadZone.classList.remove('dragover'));
-uploadZone.addEventListener('drop', e => { e.preventDefault(); uploadZone.classList.remove('dragover'); handleFile(e.dataTransfer.files[0]); });
-fileInput.addEventListener('change', e => { if (e.target.files[0]) handleFile(e.target.files[0]); });
+uploadZone.addEventListener('drop', e => { e.preventDefault(); uploadZone.classList.remove('dragover'); addFiles(e.dataTransfer.files); });
+fileInput.addEventListener('change', e => { if (e.target.files.length) addFiles(e.target.files); fileInput.value = ''; });
 
-function handleFile(file) {
-  if (!file) return;
-  if (!file.name.endsWith('.csv')) {
-    document.getElementById('uploadError').innerHTML = '<div class="error-msg">Please upload a CSV file.</div>';
+function formatFileSize(bytes) {
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+function addFiles(fileList) {
+  document.getElementById('uploadError').innerHTML = '';
+  let hasInvalid = false;
+  for (const file of fileList) {
+    if (!file.name.endsWith('.csv')) { hasInvalid = true; continue; }
+    // Skip duplicates by name+size
+    if (pendingFiles.some(f => f.file.name === file.name && f.file.size === file.size)) continue;
+    pendingFiles.push({ file, id: ++fileIdCounter });
+  }
+  if (hasInvalid && pendingFiles.length === 0) {
+    document.getElementById('uploadError').innerHTML = '<div class="error-msg">Please upload CSV files only.</div>';
     return;
   }
-  document.getElementById('uploadError').innerHTML = '';
-  showProcessing('Reading file...', 2);
+  if (pendingFiles.length === 1 && !hasInvalid) {
+    // Single file: process immediately (same as original behavior)
+    processAllFiles();
+    return;
+  }
+  renderFileList();
+}
 
-  const reader = new FileReader();
-  reader.onload = function(e) {
-    const csvText = e.target.result;
-    startWorker(csvText);
-  };
-  reader.onerror = function() {
-    hideProcessing();
-    document.getElementById('uploadError').innerHTML = '<div class="error-msg">Error reading file. Please try again.</div>';
-  };
-  reader.readAsText(file);
+function removeFile(id) {
+  pendingFiles = pendingFiles.filter(f => f.id !== id);
+  if (pendingFiles.length === 0) {
+    document.getElementById('fileList').style.display = 'none';
+    return;
+  }
+  renderFileList();
+}
+
+function renderFileList() {
+  const listEl = document.getElementById('fileList');
+  const itemsEl = document.getElementById('fileItems');
+  const summaryEl = document.getElementById('fileSummary');
+  listEl.style.display = 'block';
+
+  itemsEl.innerHTML = pendingFiles.map(f => `
+    <div class="file-item">
+      <div class="file-info">
+        <span class="file-name">${f.file.name}</span>
+        <span class="file-size">${formatFileSize(f.file.size)}</span>
+      </div>
+      <button class="file-remove" onclick="removeFile(${f.id})" title="Remove">&times;</button>
+    </div>
+  `).join('');
+
+  const totalSize = pendingFiles.reduce((sum, f) => sum + f.file.size, 0);
+  summaryEl.textContent = `${pendingFiles.length} file${pendingFiles.length > 1 ? 's' : ''} selected — ${formatFileSize(totalSize)} total`;
+}
+
+function processAllFiles() {
+  if (pendingFiles.length === 0) return;
+  document.getElementById('uploadError').innerHTML = '';
+  showProcessing(`Reading ${pendingFiles.length} file${pendingFiles.length > 1 ? 's' : ''}...`, 2);
+
+  // Read all files and concatenate their CSV content
+  const fileTexts = [];
+  let loaded = 0;
+  const total = pendingFiles.length;
+
+  for (let i = 0; i < total; i++) {
+    const reader = new FileReader();
+    const idx = i;
+    reader.onload = function(e) {
+      fileTexts[idx] = e.target.result;
+      loaded++;
+      showProcessing(`Reading file ${loaded} of ${total}...`, 2 + Math.round(loaded / total * 10));
+      if (loaded === total) {
+        // Merge CSVs: take header from first file, data rows from all
+        const combined = mergeCSVTexts(fileTexts);
+        if (combined.error) {
+          hideProcessing();
+          document.getElementById('uploadError').innerHTML = `<div class="error-msg">${combined.error}</div>`;
+          return;
+        }
+        startWorker(combined.text);
+      }
+    };
+    reader.onerror = function() {
+      hideProcessing();
+      document.getElementById('uploadError').innerHTML = '<div class="error-msg">Error reading file. Please try again.</div>';
+    };
+    reader.readAsText(pendingFiles[i].file);
+  }
+}
+
+function mergeCSVTexts(texts) {
+  if (texts.length === 1) return { text: texts[0] };
+
+  // Extract header from first file
+  const firstNewline = texts[0].indexOf('\n');
+  if (firstNewline === -1) return { error: 'First file appears to be empty.' };
+  const header = texts[0].substring(0, firstNewline).trim();
+  const headerCols = header.split(',').map(h => h.trim().replace(/^"|"$/g, ''));
+
+  // Start with the full first file
+  let merged = texts[0].trim();
+
+  // Append data rows from subsequent files (skip their headers)
+  for (let i = 1; i < texts.length; i++) {
+    const nl = texts[i].indexOf('\n');
+    if (nl === -1) continue; // Empty file, skip
+
+    // Validate that the header matches
+    const otherHeader = texts[i].substring(0, nl).trim();
+    const otherCols = otherHeader.split(',').map(h => h.trim().replace(/^"|"$/g, ''));
+    if (otherCols.length !== headerCols.length) {
+      return { error: `File ${i + 1} has ${otherCols.length} columns but file 1 has ${headerCols.length} columns. All files must have the same column structure.` };
+    }
+
+    // Append rows (everything after the header line)
+    const dataRows = texts[i].substring(nl + 1).trim();
+    if (dataRows) {
+      merged += '\n' + dataRows;
+    }
+  }
+
+  return { text: merged };
 }
 
 function startWorker(csvText) {
@@ -993,8 +1127,13 @@ function resetToUpload() {
   // Reset tabs
   document.querySelectorAll('.tab').forEach((t,i) => t.classList.toggle('active', i===0));
   document.querySelectorAll('.tab-content').forEach((t,i) => t.classList.toggle('active', i===0));
-  // Reset file input
+  // Reset file input and pending files
+  pendingFiles = [];
+  fileIdCounter = 0;
   fileInput.value = '';
+  document.getElementById('fileList').style.display = 'none';
+  document.getElementById('fileItems').innerHTML = '';
+  document.getElementById('uploadError').innerHTML = '';
 }
 
 // ─── Tab Navigation ───
